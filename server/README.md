@@ -27,7 +27,7 @@ node server.js
 | SESSION_SECRET | 必填，加密奖品与会话；丢失后已存奖品无法解密，不要更换 |
 | SITE | 本站公网地址（OAuth 回调要用） |
 | FORUM | Discourse 论坛地址 |
-| ISSUER | OAuth/OIDC 授权站地址 |
+| ISSUER | OAuth/OIDC 授权站地址。**不用手填端点路径**：程序会读该地址的 `/.well-known/openid-configuration` 自动取授权/token/userinfo/JWKS 端点，换任何 Connect 实例都不必改代码。读不到时退回旧约定（`/oauth/authorize`），并在日志里告警 |
 | CLIENT_ID / CLIENT_SECRET | 授权站里建的应用，回调填 `SITE/oauth/callback` |
 | PORT | 监听端口，默认 3000 |
 | DB_PATH | SQLite 文件路径，默认 lottery.db |
@@ -56,6 +56,22 @@ SESSION_SECRET=test-only-secret-01234567 SITE=http://localhost:3000 \
 - 审计流水表记录每次开奖与库存操作
 - 抽奖核心算法与 Cloudflare 版共用（种子承诺 + drand 信标 + 名单/规则哈希），结果可独立复算
 - 适合有服务器、想要数据完全自持的论坛；没服务器用根目录的 Cloudflare 版
+
+## 联调记录（真实环境验证）
+
+已在真实论坛与真实 OIDC 上完整跑通，非模拟：
+
+| 环节 | 结果 |
+|---|---|
+| OIDC 登录 | 授权站 `/oauth2/auth` → 论坛登录 → 回调换 token → 站点会话 `@xunuo` |
+| 开奖 | 真实帖子 23 楼 → 19 位有效参与者（自动排除楼主 4 条回帖与已删除楼层）→ 中奖 3 人 |
+| 填奖品 | `POST /api/save-prizes` → `{"ok":true,"filled":3}`，奖品加密入库 |
+| 领奖 | 中奖人会话可领取，第二次请求返回 `repeat:true` 且不重复写审计/推通知 |
+| 越权拦截 | 非中奖人 → `你不是本次中奖人`；未登录 → `请先登录`；非楼主开奖 → `只有帖子作者本人能开奖` |
+| 替补顺延 | 过期未领者被移除，`status=waiting` 的替补升为中奖人并标记 `promoted` |
+
+联调中发现并修复的一个问题：`/api/claim` 原本在事务提交后**无条件**调用 `pushExternal`，中奖人刷新页面或重放请求会把「已领取」通知重复推送到 Webhook/TG。现改为只在首次领取时推送。
+
 
 ## 功能
 

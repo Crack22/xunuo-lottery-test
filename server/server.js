@@ -254,11 +254,45 @@ function getSession(req) {
     return data.exp > Date.now() ? { username: data.u } : null;
   } catch { return null; }
 }
+// ---------- OIDC 端点发现 ----------
+// 不要再拼 URL：不同 Connect 部署的授权端点前缀并不一样
+// （实测雪花论坛是 /oauth2/auth、/oauth2/token、/oauth2/certs，而代码原来拼的是 /oauth/authorize → 404）。
+// 优先读 openid-configuration，读不到再按旧约定兜底，两种部署都能跑。
+const OIDC_FALLBACK = {
+  authorization_endpoint: `${ISSUER}/oauth/authorize`,
+  token_endpoint: `${ISSUER}/oauth/token`,
+  jwks_uri: `${ISSUER}/certs`,
+  userinfo_endpoint: `${ISSUER}/userinfo`,
+};
+let oidcCache = { at: 0, doc: null };
+async function getOidc() {
+  if (oidcCache.doc && Date.now() - oidcCache.at < 30 * 60000) return oidcCache.doc;
+  const bases = [ISSUER, `${ISSUER}/oauth2`];
+  for (const b of bases) {
+    try {
+      const r = await fetch(`${b}/.well-known/openid-configuration`, { signal: AbortSignal.timeout(5000) });
+      if (!r.ok) continue;
+      const doc = await r.json();
+      if (doc?.authorization_endpoint && doc?.token_endpoint) {
+        oidcCache = { at: Date.now(), doc: { ...OIDC_FALLBACK, ...doc } };
+        return oidcCache.doc;
+      }
+    } catch {}
+  }
+  // 发现失败：用旧约定兜底，并告警一次（不阻塞登录）
+  if (!oidcCache.doc) {
+    console.warn("⚠️  无法读取 OIDC discovery，退回旧端点约定。若登录 404 请检查 ISSUER 配置");
+    oidcCache = { at: Date.now(), doc: OIDC_FALLBACK };
+  }
+  return oidcCache.doc;
+}
+
 // JWKS 缓存：原版每次登录都去授权站拉一遍 certs，登录高峰期就是自己打自己
 let jwksCache = { at: 0, data: null };
 async function getJwks() {
   if (jwksCache.data && Date.now() - jwksCache.at < 10 * 60000) return jwksCache.data;
-  const r = await fetch(`${ISSUER}/certs`, { signal: AbortSignal.timeout(5000) });
+  const { jwks_uri } = await getOidc();
+  const r = await fetch(jwks_uri, { signal: AbortSignal.timeout(5000) });
   if (!r.ok) {
     if (jwksCache.data) return jwksCache.data; // 拉不动就先用旧公钥，别让登录整体挂掉
     throw new Error("授权站公钥获取失败（" + r.status + "）");
@@ -280,7 +314,9 @@ async function verifyIdToken(idToken, nonce) {
     Buffer.from(s, "base64url"), Buffer.from(`${h}.${p}`));
   if (!ok) throw new Error("签名无效");
   const auds = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
-  if (payload.iss !== ISSUER || !auds.includes(CLIENT_ID)) throw new Error("iss/aud 不匹配");
+  const expectIss = (oidcCache.doc && oidcCache.doc.issuer) || ISSUER;
+  if (payload.iss !== expectIss && payload.iss !== ISSUER) throw new Error("iss/aud 不匹配");
+  if (!auds.includes(CLIENT_ID)) throw new Error("iss/aud 不匹配");
   if (payload.exp < Date.now() / 1000) throw new Error("token 过期");
   if (payload.iat > Date.now() / 1000 + 300) throw new Error("iat 异常");
   if (nonce && payload.nonce !== nonce) throw new Error("nonce 不匹配");
@@ -1059,9 +1095,10 @@ const server = createServer(async (req, res) => {
       const state = randomBytes(16).toString("hex");
       const verifier = randomBytes(32).toString("base64url");
       const challenge = createHash("sha256").update(verifier).digest("base64url");
+      const oidc = await getOidc();
       res.writeHead(302, {
         "Set-Cookie": `oauth=${nonce}.${state}.${verifier}; ${cookieAttrs(600)}`,
-        Location: `${ISSUER}/oauth/authorize?response_type=code&client_id=${CLIENT_ID}&redirect_uri=${encodeURIComponent(SITE + "/oauth/callback")}&scope=openid%20profile&nonce=${nonce}&state=${state}&code_challenge=${challenge}&code_challenge_method=S256`,
+        Location: `${oidc.authorization_endpoint}?response_type=code&client_id=${CLIENT_ID}&redirect_uri=${encodeURIComponent(SITE + "/oauth/callback")}&scope=openid%20profile&nonce=${nonce}&state=${state}&code_challenge=${challenge}&code_challenge_method=S256`,
       });
       return res.end();
     }
@@ -1072,7 +1109,8 @@ const server = createServer(async (req, res) => {
     if (path === "/oauth/callback") {
       const [nonce, state, verifier] = (req.headers.cookie || "").match(/oauth=([^;]+)/)?.[1]?.split(".") || [];
       if (url.searchParams.get("state") !== state) throw new Error("state 不匹配");
-      const tokenRes = await fetch(`${ISSUER}/oauth/token`, {
+      const oidcTok = await getOidc();
+      const tokenRes = await fetch(oidcTok.token_endpoint, {
         method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({
           grant_type: "authorization_code", code: url.searchParams.get("code"),
@@ -1191,15 +1229,18 @@ const server = createServer(async (req, res) => {
         if (!w.prize_enc) throw new Error("楼主还没填奖品");
         // 先解密再 COMMIT：原版提交后才解密，密钥/数据有问题时会出现「已领取但拿不到奖品」
         const prize = decrypt(w.prize_enc);
-        if (!w.claimed) {
+        // 重复领取是幂等的：奖品照常返回，但不重复写审计/推通知
+        const firstClaim = !w.claimed;
+        if (firstClaim) {
           w.claimed = true; w.claimed_at = new Date().toISOString();
           saveDrawState(r);
           audit(session.username, "claim", r.id);
           notify(r.host, `🎁 @${session.username} 已领取「${r.topic_title}」的奖品`, `/r/${r.id}`);
         }
         db.exec("COMMIT");
-        pushExternal(r.host, "claimed", `🎁 @${session.username} 已领取「${r.topic_title}」的奖品`);
-        return json(res, { ok: true, prize });
+        // 原版在 COMMIT 之外无条件推送：中奖人刷新或重放请求会重复推 Webhook/TG
+        if (firstClaim) pushExternal(r.host, "claimed", `🎁 @${session.username} 已领取「${r.topic_title}」的奖品`);
+        return json(res, { ok: true, prize, repeat: !firstClaim });
       } catch (e) { db.exec("ROLLBACK"); throw e; }
     }
     if (path === "/api/save-prizes" && req.method === "POST") {
