@@ -1,0 +1,12 @@
+wrangler.toml
+.wrangler/
+.dev.vars
+*.bak*
+__pycache__/
+# 本地数据库/依赖
+*.db
+*.db-shm
+*.db-wal
+lottery.db*
+node_modules/
+.DS_Store
